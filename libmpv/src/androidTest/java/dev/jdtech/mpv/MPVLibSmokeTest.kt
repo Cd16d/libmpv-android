@@ -121,4 +121,30 @@ class MPVLibSmokeTest {
             mpv.destroy()
         }
     }
+
+    @Test
+    fun hdrColorHintOptionsAccepted() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val mpv = MPVLib.create(context) ?: throw AssertionError("MPVLib.create returned null")
+        try {
+            assertEquals(0, mpv.setOptionString("vo", "gpu-next"))
+            assertEquals(0, mpv.setOptionString("ao", "null"))
+            assertEquals(0, mpv.setOptionString("force-window", "no"))
+            assertEquals(0, mpv.setOptionString("gpu-context", "android"))
+            assertEquals(0, mpv.setOptionString("opengl-es", "yes"))
+            assertEquals(0, mpv.setOptionString("target-colorspace-hint", "yes"))
+            assertEquals(0, mpv.setOptionString("target-colorspace-hint-mode", "source"))
+            assertEquals(0, mpv.setOptionString("target-peak", "auto"))
+            assertEquals(0, mpv.setOptionString("image-subs-hdr-peak", "sdr"))
+            mpv.init()
+
+            mpv.observeProperty("video-params/gamma", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+            mpv.observeProperty("video-params/primaries", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+            mpv.observeProperty("video-target-params/gamma", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+
+            assertEquals("yes", mpv.getPropertyString("target-colorspace-hint"))
+        } finally {
+            mpv.destroy()
+        }
+    }
 }

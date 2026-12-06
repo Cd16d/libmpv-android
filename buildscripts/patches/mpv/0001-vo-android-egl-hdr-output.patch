@@ -1,0 +1,279 @@
+diff --git a/video/out/gpu/context.h b/video/out/gpu/context.h
+index 68a3621..f875b6a 100644
+--- a/video/out/gpu/context.h
++++ b/video/out/gpu/context.h
+@@ -83,6 +83,9 @@ struct ra_ctx_params {
+     // See ra_swapchain_fns.set_color. Optional.
+     bool (*set_color)(struct ra_ctx *ctx, struct mp_image_params *params);
+ 
++    // See ra_swapchain_fns.recreate_surface. Optional.
++    bool (*recreate_surface)(struct ra_ctx *ctx, const int32_t *attribs);
++
+     // See ra_swapchain_fns.get_vsync.
+     void (*get_vsync)(struct ra_ctx *ctx, struct vo_vsync_info *info);
+ 
+@@ -126,6 +129,11 @@ struct ra_swapchain_fns {
+     // functions to configure color spaces. Returns true if request was handled.
+     bool (*set_color)(struct ra_swapchain *sw, struct mp_image_params *params);
+ 
++    // Recreate the surface with the given EGL surface attributes, terminated
++    // by EGL_NONE, or NULL for the default. Returns true if the attributes
++    // were applied. Optional.
++    bool (*recreate_surface)(struct ra_swapchain *sw, const int32_t *attribs);
++
+     // Called when rendering starts. Returns NULL on failure. This must be
+     // followed by submit_frame, to submit the rendered frame. This function
+     // can also fail sporadically, and such errors should be ignored unless
+diff --git a/video/out/gpu_next/context.c b/video/out/gpu_next/context.c
+index 369921c..c1f3295 100644
+--- a/video/out/gpu_next/context.c
++++ b/video/out/gpu_next/context.c
+@@ -41,7 +41,7 @@
+ #if HAVE_GL
+ #include "video/out/opengl/context.h"
+ #include "video/out/opengl/ra_gl.h"
+-# if HAVE_EGL
++# if HAVE_EGL || HAVE_EGL_ANDROID
+ #include <EGL/egl.h>
+ # endif
+ #endif
+@@ -50,6 +50,15 @@
+ #include "video/out/vulkan/context.h"
+ #endif
+ 
++#if HAVE_GL && defined(PL_HAVE_OPENGL) && \
++    (PL_API_VER >= 399 || defined(PL_HAVE_OPENGL_RECREATE_SURFACE))
++static bool gpu_ctx_recreate_surface(void *priv, const int32_t *attribs)
++{
++    struct ra_swapchain *sw = priv;
++    return sw->fns->recreate_surface && sw->fns->recreate_surface(sw, attribs);
++}
++#endif
++
+ #if HAVE_D3D11
+ static bool d3d11_pl_init(struct vo *vo, struct gpu_ctx *ctx,
+                           struct ra_ctx_opts *ctx_opts)
+@@ -148,7 +157,7 @@ struct gpu_ctx *gpu_ctx_create(struct vo *vo, struct ra_ctx_opts *ctx_opts)
+             .get_proc_addr_ex = (void *) gl->get_fn,
+             .proc_ctx = gl->fn_ctx,
+         );
+-# if HAVE_EGL
++# if HAVE_EGL || HAVE_EGL_ANDROID
+         params.egl_display = eglGetCurrentDisplay();
+         params.egl_context = eglGetCurrentContext();
+ # endif
+@@ -162,6 +171,10 @@ struct gpu_ctx *gpu_ctx_create(struct vo *vo, struct ra_ctx_opts *ctx_opts)
+         ctx->swapchain = pl_opengl_create_swapchain(opengl, pl_opengl_swapchain_params(
+             .max_swapchain_depth = vo->opts->swapchain_depth,
+             .framebuffer.flipped = gl->flipped,
++#if PL_API_VER >= 399 || defined(PL_HAVE_OPENGL_RECREATE_SURFACE)
++            .recreate_surface = gpu_ctx_recreate_surface,
++            .priv = ctx->ra_ctx->swapchain,
++#endif
+         ));
+         if (!ctx->swapchain)
+             goto err_out;
+diff --git a/video/out/opengl/context.c b/video/out/opengl/context.c
+index 9b8cabf..94dd28f 100644
+--- a/video/out/opengl/context.c
++++ b/video/out/opengl/context.c
+@@ -323,6 +323,15 @@ static bool ra_gl_ctx_set_color(struct ra_swapchain *sw, struct mp_image_params
+     return false;
+ }
+ 
++static bool ra_gl_ctx_recreate_surface(struct ra_swapchain *sw,
++                                       const int32_t *attribs)
++{
++    struct priv *p = sw->priv;
++    if (p->params.recreate_surface)
++        return p->params.recreate_surface(sw->ctx, attribs);
++    return false;
++}
++
+ static pl_color_space_t ra_gl_ctx_target_csp(struct ra_swapchain *sw)
+ {
+     struct priv *p = sw->priv;
+@@ -334,6 +343,7 @@ static pl_color_space_t ra_gl_ctx_target_csp(struct ra_swapchain *sw)
+ static const struct ra_swapchain_fns ra_gl_swapchain_fns = {
+     .color_depth   = ra_gl_ctx_color_depth,
+     .set_color     = ra_gl_ctx_set_color,
++    .recreate_surface = ra_gl_ctx_recreate_surface,
+     .target_csp    = ra_gl_ctx_target_csp,
+     .start_frame   = ra_gl_ctx_start_frame,
+     .submit_frame  = ra_gl_ctx_submit_frame,
+diff --git a/video/out/opengl/context_android.c b/video/out/opengl/context_android.c
+index 0a12cf8..2313f6f 100644
+--- a/video/out/opengl/context_android.c
++++ b/video/out/opengl/context_android.c
+@@ -15,6 +15,7 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <assert.h>
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+ 
+@@ -22,12 +23,21 @@
+ #include "egl_helpers.h"
+ #include "common/common.h"
+ #include "context.h"
++#include "utils.h"
++
++static_assert(sizeof(EGLint) == sizeof(int32_t), "");
++
++#ifndef EGL_COLOR_COMPONENT_TYPE_EXT
++#define EGL_COLOR_COMPONENT_TYPE_EXT 0x3339
++#define EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT 0x333B
++#endif
+ 
+ struct priv {
+     struct GL gl;
+     EGLDisplay egl_display;
+     EGLContext egl_context;
+     EGLSurface egl_surface;
++    EGLConfig egl_config;
+ };
+ 
+ static void android_swap_buffers(struct ra_ctx *ctx)
+@@ -52,6 +62,73 @@ static void android_uninit(struct ra_ctx *ctx)
+     vo_android_uninit(ctx->vo);
+ }
+ 
++static int android_refine_config(void *user_data, EGLConfig *configs, int num_configs)
++{
++    EGLDisplay display = user_data;
++    const char *exts = eglQueryString(display, EGL_EXTENSIONS);
++    if (!exts || !gl_check_extension(exts, "EGL_EXT_gl_colorspace_bt2020_pq"))
++        return 0;
++
++    bool has_float_ext = gl_check_extension(exts, "EGL_EXT_pixel_format_float");
++    for (int i = 0; i < num_configs; i++) {
++        EGLint r = 0, g = 0, b = 0, a = 0;
++        eglGetConfigAttrib(display, configs[i], EGL_RED_SIZE, &r);
++        eglGetConfigAttrib(display, configs[i], EGL_GREEN_SIZE, &g);
++        eglGetConfigAttrib(display, configs[i], EGL_BLUE_SIZE, &b);
++        eglGetConfigAttrib(display, configs[i], EGL_ALPHA_SIZE, &a);
++        if (r != 10 || g != 10 || b != 10 || a != 2)
++            continue;
++        if (has_float_ext) {
++            EGLint comp_type = 0;
++            eglGetConfigAttrib(display, configs[i], EGL_COLOR_COMPONENT_TYPE_EXT, &comp_type);
++            if (comp_type == EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT)
++                continue;
++        }
++        return i;
++    }
++
++    return 0;
++}
++
++static bool android_recreate_surface(struct ra_ctx *ctx, const int32_t *attribs)
++{
++    struct priv *p = ctx->priv;
++    ANativeWindow *win = vo_android_native_window(ctx->vo);
++    if (!win)
++        return false;
++
++    eglMakeCurrent(p->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
++                   EGL_NO_CONTEXT);
++    if (p->egl_surface != EGL_NO_SURFACE) {
++        eglDestroySurface(p->egl_display, p->egl_surface);
++        p->egl_surface = EGL_NO_SURFACE;
++    }
++
++    bool applied = true;
++    EGLSurface surf = eglCreateWindowSurface(p->egl_display, p->egl_config,
++                                             (EGLNativeWindowType)win,
++                                             (const EGLint *)attribs);
++    if (surf == EGL_NO_SURFACE && attribs) {
++        MP_WARN(ctx, "Could not apply EGL surface attributes, trying defaults.\n");
++        surf = eglCreateWindowSurface(p->egl_display, p->egl_config,
++                                      (EGLNativeWindowType)win, NULL);
++        applied = false;
++    }
++
++    if (surf == EGL_NO_SURFACE) {
++        MP_ERR(ctx, "Could not recreate the EGL surface.\n");
++        return false;
++    }
++
++    p->egl_surface = surf;
++    if (!eglMakeCurrent(p->egl_display, surf, surf, p->egl_context)) {
++        MP_ERR(ctx, "Failed to make the EGL surface current.\n");
++        return false;
++    }
++
++    return applied;
++}
++
+ static bool android_init(struct ra_ctx *ctx)
+ {
+     struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
+@@ -66,32 +143,54 @@ static bool android_init(struct ra_ctx *ctx)
+     }
+ 
+     EGLConfig config;
+-    if (!mpegl_create_context(ctx, p->egl_display, &p->egl_context, &config))
++    struct mpegl_cb cb = {
++        .refine_config = android_refine_config,
++        .user_data = p->egl_display,
++    };
++    if (!mpegl_create_context_cb(ctx, p->egl_display, cb, &p->egl_context, &config))
+         goto fail;
+ 
++    p->egl_config = config;
++
+     ANativeWindow *native_window = vo_android_native_window(ctx->vo);
+     EGLint format;
+     eglGetConfigAttrib(p->egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
+     ANativeWindow_setBuffersGeometry(native_window, 0, 0, format);
+ 
+-    p->egl_surface = eglCreateWindowSurface(p->egl_display, config,
+-                                    (EGLNativeWindowType)native_window, NULL);
+-
+-    if (p->egl_surface == EGL_NO_SURFACE) {
+-        MP_FATAL(ctx, "Could not create EGL surface!\n");
+-        goto fail;
+-    }
++    if (!android_recreate_surface(ctx, NULL)) {
++        EGLint r_size = 0;
++        eglGetConfigAttrib(p->egl_display, config, EGL_RED_SIZE, &r_size);
++        if (r_size <= 8)
++            goto fail;
+ 
+-    if (!eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface,
+-                        p->egl_context)) {
+-        MP_FATAL(ctx, "Failed to set context!\n");
+-        goto fail;
++        MP_WARN(ctx, "10-bit EGL surface creation failed, falling back to 8-bit config.\n");
++        eglMakeCurrent(p->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
++                       EGL_NO_CONTEXT);
++        if (p->egl_surface != EGL_NO_SURFACE) {
++            eglDestroySurface(p->egl_display, p->egl_surface);
++            p->egl_surface = EGL_NO_SURFACE;
++        }
++        if (p->egl_context != EGL_NO_CONTEXT) {
++            eglDestroyContext(p->egl_display, p->egl_context);
++            p->egl_context = EGL_NO_CONTEXT;
++        }
++
++        if (!mpegl_create_context(ctx, p->egl_display, &p->egl_context, &config))
++            goto fail;
++
++        p->egl_config = config;
++        eglGetConfigAttrib(p->egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
++        ANativeWindow_setBuffersGeometry(native_window, 0, 0, format);
++
++        if (!android_recreate_surface(ctx, NULL))
++            goto fail;
+     }
+ 
+     mpegl_load_functions(&p->gl, ctx->log);
+ 
+     struct ra_ctx_params params = {
+-        .swap_buffers = android_swap_buffers,
++        .swap_buffers     = android_swap_buffers,
++        .recreate_surface = android_recreate_surface,
+     };
+ 
+     if (!ra_gl_ctx_init(ctx, &p->gl, params))

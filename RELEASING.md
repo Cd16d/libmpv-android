@@ -17,10 +17,10 @@ The public GPG key must be published to public keyservers (`keys.openpgp.org`, `
 ## Release Process
 
 1. Ensure all changes are committed and pushed to `main`.
-2. Create and push a git tag matching the version pattern:
+2. Create and push a git tag matching the version pattern (`v<UPSTREAM_VERSION>-hdr-filters.<N>`, lowercase with `-` separators for Maven Central compatibility):
    ```bash
-   git tag -a v1.1.0-filters -m "libmpv 1.1.0-filters"
-   git push origin v1.1.0-filters
+   git tag -a v1.1.0-hdr-filters.1 -m "libmpv 1.1.0-hdr-filters.1"
+   git push origin v1.1.0-hdr-filters.1
    ```
 3. The GitHub Actions workflow `.github/workflows/publish.yaml` will automatically:
    - Build all native ABIs (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`)
